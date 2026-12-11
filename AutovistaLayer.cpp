@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -69,6 +72,90 @@ std::atomic<unsigned> controlMessages{0};
 std::atomic<unsigned> sceneMessages{0};
 std::mutex pairedPartMutex;
 std::unordered_set<std::string> pairedPartAssets;
+std::unordered_set<std::string> excludedPackCars;
+constexpr wchar_t kInclusionFile[] = L"FH2_AutovistaLayer_include.txt";
+
+std::string lowerAscii(std::string name) {
+    for (char& c : name) {
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    }
+    return name;
+}
+
+std::string_view trim(std::string_view line) {
+    const auto start = line.find_first_not_of(" \t\r");
+    if (start == std::string_view::npos)
+        return {};
+    return line.substr(start, line.find_last_not_of(" \t\r") - start + 1);
+}
+
+bool parseCarId(std::string_view text, unsigned& id) {
+    text = trim(text);
+    if (text.empty())
+        return false;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, id);
+    return result.ec == std::errc{} && result.ptr == end && id != 0;
+}
+
+void loadPackPolicy(const std::filesystem::path& gameDir) {
+    namespace fs = std::filesystem;
+    const auto mods = gameDir / L"fh2-mods";
+    const auto list = mods / kInclusionFile;
+    // CREATE_NEW preserves the player's file, including an intentionally empty list.
+    const HANDLE file = CreateFileW(list.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        constexpr char instructions[] =
+            "# Enter one FH2 Mod Platform car ID per line to enable AutovistaLayer.\r\n"
+            "# See platform-car-ids.txt for the assigned IDs. Restart FH2 after editing.\r\n";
+        DWORD written = 0;
+        const auto size = static_cast<DWORD>(sizeof instructions - 1);
+        if (!WriteFile(file, instructions, size, &written, nullptr) || written != size)
+            platform->log(mod, "Could not write instructions to the car pack inclusion list.");
+        CloseHandle(file);
+    } else if (GetLastError() != ERROR_FILE_EXISTS) {
+        platform->log(mod, "Could not create the car pack inclusion list.");
+    }
+
+    std::unordered_set<unsigned> includedIds;
+    std::ifstream inclusion(list);
+    for (std::string line; std::getline(inclusion, line);) {
+        if (line.rfind("\xEF\xBB\xBF", 0) == 0)
+            line.erase(0, 3);
+        unsigned id = 0;
+        if (parseCarId(std::string_view(line).substr(0, line.find('#')), id))
+            includedIds.insert(id);
+    }
+
+    // Models reference the archive's media name. Include replacement archives
+    // as well as packs that receive a new ID from the platform.
+    std::error_code ec;
+    const auto packs = gameDir / L"fh2-cars";
+    for (fs::directory_iterator pack(packs, ec), end; pack != end; pack.increment(ec)) {
+        std::error_code itemError;
+        if (!pack->is_directory(itemError))
+            continue;
+        const auto cars = pack->path() / L"media" / L"cars";
+        for (fs::directory_iterator car(cars, itemError); car != end; car.increment(itemError)) {
+            std::error_code typeError;
+            if (car->is_directory(typeError))
+                excludedPackCars.insert(lowerAscii(car->path().filename().u8string()));
+            else if (car->is_regular_file(typeError) && lowerAscii(car->path().extension().u8string()) == ".zip")
+                excludedPackCars.insert(lowerAscii(car->path().stem().u8string()));
+        }
+    }
+
+    std::ifstream ids(mods / L"platform-car-ids.txt");
+    for (std::string line; std::getline(ids, line);) {
+        const auto separator = line.find('\t');
+        unsigned id = 0;
+        if (separator != std::string::npos && parseCarId(std::string_view(line).substr(separator + 1), id) &&
+            includedIds.count(id))
+            excludedPackCars.erase(lowerAscii(line.substr(0, separator)));
+    }
+}
 
 struct ScenePart {
     unsigned char* record;
@@ -136,6 +223,13 @@ void changeAutoshowPreview(void*, const char*, int value) {
 bool isCarModel(std::string_view path) {
     return path.rfind(kCarsRoot, 0) == 0 && path.size() > kCarsRoot.size() &&
            path.size() >= 9 && path.substr(path.size() - 9) == ".modelbin";
+}
+
+bool permitsCarModelLod(std::string_view path) {
+    if (!isCarModel(path))
+        return false;
+    path.remove_prefix(kCarsRoot.size());
+    return excludedPackCars.count(std::string(path.substr(0, path.find('\\')))) == 0;
 }
 
 bool endsWith(std::string_view text, std::string_view suffix) {
@@ -281,7 +375,7 @@ std::uintptr_t readSceneModel(void* record, void* reader, void* context) {
     const auto result = originalReadSceneModel(record, reader, context);
     auto* bytes = static_cast<unsigned char*>(record);
     char path[512];
-    if (!isReading(reader) || !copyAssetPath(bytes + 0x18, path, sizeof path) || !isCarModel(path))
+    if (!isReading(reader) || !copyAssetPath(bytes + 0x18, path, sizeof path) || !permitsCarModelLod(path))
         return result;
 
     // The native carbin reader stores the rendering LOD mask here before
@@ -403,7 +497,7 @@ bool observeModel(void* model, void* bundle, const void* member) {
     if (!member || !copyAssetPath(reinterpret_cast<const unsigned char*>(
             reinterpret_cast<std::uintptr_t>(member) - 0x38), path, sizeof path))
         return true;
-    if (isCarModel(path)) {
+    if (permitsCarModelLod(path)) {
         auto* bytes = static_cast<unsigned char*>(model);
         promoteParsedModel(bytes, path);
         suppressPairedLod0(bytes, path);
@@ -454,6 +548,13 @@ std::uintptr_t observeControl(void* control, void* reader) {
 }
 
 DWORD WINAPI install(void*) {
+    if (platform->azimuth_dir && *platform->azimuth_dir) {
+        if (!platform->wait_for_mods(60000)) {
+            platform->log(mod, "The platform did not finish loading car packs. LOD hooks were skipped.");
+            return 0;
+        }
+        loadPackPolicy(platform->azimuth_dir);
+    }
     auto* game = static_cast<unsigned char*>(platform->wait_for_code(60000));
     if (!game || std::memcmp(game + kParseModelRva, kParseModelCode, sizeof kParseModelCode)
               || std::memcmp(game + kApplyRenderModeRva, kApplyRenderModeCode, sizeof kApplyRenderModeCode)
@@ -485,13 +586,34 @@ DWORD WINAPI install(void*) {
 }
 }
 
+bool permitsPreviewLod(std::wstring_view resourceName) {
+    // The preview resource can be a media name or a path to the archive/carbin.
+    while (!resourceName.empty()) {
+        const auto separator = resourceName.find_first_of(L"\\/");
+        const auto part = resourceName.substr(0, separator);
+        const auto stem = part.substr(0, part.find(L'.'));
+        if (std::all_of(stem.begin(), stem.end(), [](wchar_t c) { return c <= 0x7F; })) {
+            std::string mediaName;
+            mediaName.reserve(stem.size());
+            for (wchar_t c : stem)
+                mediaName.push_back(static_cast<char>(c));
+            if (excludedPackCars.count(lowerAscii(std::move(mediaName))))
+                return false;
+        }
+        if (separator == std::wstring_view::npos)
+            break;
+        resourceName.remove_prefix(separator + 1);
+    }
+    return true;
+}
+
 FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* api) {
     if (!api || api->api_version < 3)
         return 1;
     FH2ModInfo info{};
     info.size = sizeof info;
     info.name = "FH2_AutovistaLayer";
-    info.version = "0.4.1";
+    info.version = "0.5.0";
     info.github_repo = "suderek22/FH2_AutovistaLayer";
     info.check_updates = 1;
     info.description = "Includes showroom geometry when the game renders a car at LOD0.";

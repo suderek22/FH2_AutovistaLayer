@@ -3,9 +3,12 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include "fh2mod.h"
 #include "AutoshowLayout.h"
+
+bool permitsPreviewLod(std::wstring_view resourceName);
 
 namespace {
 // CarColorSelect is the native page backing A_CarDetails. Colour selection
@@ -79,6 +82,22 @@ bool loadPreviewLod() {
     }
 }
 
+bool previewLodAllowed(const unsigned char* car) {
+    __try {
+        // The native car resource getter copies the wide string at +0x2F0.
+        const auto* name = car + 0x2F0;
+        const auto length = *reinterpret_cast<const std::size_t*>(name + 0x10);
+        const auto capacity = *reinterpret_cast<const std::size_t*>(name + 0x18);
+        if (!length || length > capacity || length > 1024)
+            return true;
+        const auto* text = capacity < 8 ? reinterpret_cast<const wchar_t*>(name)
+                                        : *reinterpret_cast<const wchar_t* const*>(name);
+        return permitsPreviewLod({text, length});
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
 bool playPreviewState(unsigned char* car, bool open) {
     __try {
         if (!car || !*reinterpret_cast<void**>(car + 0x4D40))
@@ -141,7 +160,7 @@ void enterPreview(void* page, bool garage = false) {
     previewCar = acquireUICar();
     if (!previewCar)
         api->log(owner, "Car preview opened without a UI car.");
-    else
+    else if (previewLodAllowed(previewCar))
         api->log(owner, loadPreviewLod() ? "Car preview opened; requested preview LOD0."
                                        : "Car preview opened; could not request preview LOD0.");
 }
@@ -231,6 +250,9 @@ void installPreviewPrompts(const FH2ModApi* platform, FH2Mod* mod, bool autoshow
 
 void installCarPreviews(const FH2ModApi* platform, FH2Mod* mod, unsigned char* game, bool autoshow) {
     constexpr unsigned char getCarCode[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10};
+    constexpr unsigned char carNameCode[] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xDA, 0x48, 0x8D, 0x91, 0xC0, 0x02, 0x00, 0x00
+    };
     constexpr unsigned char shownCode[] = {0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x56, 0x48, 0x8D, 0xAC, 0x24};
     constexpr unsigned char hiddenCode[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20};
     constexpr unsigned char buttonCode[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40};
@@ -242,7 +264,8 @@ void installCarPreviews(const FH2ModApi* platform, FH2Mod* mod, unsigned char* g
         return;
     }
     if (std::memcmp(game + kGetUICar, getCarCode, sizeof getCarCode) != 0 ||
-        (autoshow && (std::memcmp(game + kPageShown, shownCode, sizeof shownCode) != 0 ||
+        (autoshow && (std::memcmp(game + kCarName, carNameCode, sizeof carNameCode) != 0 ||
+                      std::memcmp(game + kPageShown, shownCode, sizeof shownCode) != 0 ||
                       std::memcmp(game + kPageHidden, hiddenCode, sizeof hiddenCode) != 0)) ||
         std::memcmp(game + kGarageShown, garageShownCode, sizeof garageShownCode) != 0 ||
         std::memcmp(game + kGaragePauseShown, garagePauseShownCode, sizeof garagePauseShownCode) != 0 ||

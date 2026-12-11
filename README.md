@@ -1,4 +1,4 @@
-# FH2_AutovistaLayer 0.4.1
+# FH2_AutovistaLayer 0.5.0
 
 **Author** · suderek22
 
@@ -11,6 +11,10 @@ FH2_AutovistaLayer brings showroom geometry into Forza Horizon 2 free roam along
 ## How it works
 
 The DLL detects LODS geometry as the game loads each car and makes it available at LOD0. When a showroom part has a matching stock counterpart, the mod can suppress the stock part at LOD0 to avoid overlap. It uses the car's existing assets, including assets supplied by other mods, and ships as a single DLL.
+
+## Car packs in 0.5.0
+
+AutoVistaLayer skips LOD changes for car assets supplied through the platform's `fh2-cars` folder by default. To enable the standard behavior for a pack car, find its assigned ID in `fh2-mods\platform-car-ids.txt`. Add it to `fh2-mods\FH2_AutovistaLayer_include.txt`, one numeric ID per line, then restart FH2. The mod creates the inclusion list on first launch. Lines starting with `#` are comments.
 
 ## 0.4.0 Autoshow preview
 
@@ -63,4 +67,4 @@ status in the Mods menu. [AutovistaLayer releases](https://github.com/suderek22/
 
 - The LaFerrari front-panel rendering issue remains open.
 - Some cars are missing LODS parts, so the available showroom detail varies by car.
-- Custom car packs remain untested. The DLL detects LODS geometry in the assets the game loads, so custom cars using FH2's native LODS format are expected to work.
+- Results for opted-in custom cars depend on the LODS geometry supplied by the pack.
