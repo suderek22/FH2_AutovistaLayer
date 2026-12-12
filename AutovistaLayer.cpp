@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -26,6 +27,12 @@ constexpr std::uintptr_t kReadAutovistaRva = 0x130AAE0;
 constexpr std::uintptr_t kAutovistaControlVtableRva = 0x2EB9C38;
 constexpr std::uintptr_t kReadSceneModelRva = 0x11ADEE0;
 constexpr std::uintptr_t kReadSceneRva = 0x11AECB0;
+constexpr std::uintptr_t kCarMediaNamesRva = 0x354F5B0;
+constexpr std::uintptr_t kCarMediaLookupReferenceRva = 0xF61E31;
+constexpr unsigned char kCarMediaLookupCode[] = {
+    0x4C, 0x8B, 0x05, 0x78, 0xD7, 0x5E, 0x02, 0x49, 0x8B, 0x40, 0x08,
+    0x49, 0x8B, 0xC8, 0x44, 0x38, 0x70, 0x19
+};
 constexpr unsigned char kReadSceneCode[] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08
 };
@@ -73,6 +80,8 @@ std::atomic<unsigned> sceneMessages{0};
 std::mutex pairedPartMutex;
 std::unordered_set<std::string> pairedPartAssets;
 std::unordered_set<std::string> excludedPackCars;
+std::unordered_set<int> excludedCarIds;
+const unsigned char* const* carMediaNames = nullptr;
 constexpr wchar_t kInclusionFile[] = L"FH2_AutovistaLayer_include.txt";
 
 std::string lowerAscii(std::string name) {
@@ -108,8 +117,8 @@ void loadPackPolicy(const std::filesystem::path& gameDir) {
                                     nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
         constexpr char instructions[] =
-            "# Enter one FH2 Mod Platform car ID per line to enable AutovistaLayer.\r\n"
-            "# See platform-car-ids.txt for the assigned IDs. Restart FH2 after editing.\r\n";
+            "# Enter a pack car ID to enable AutovistaLayer, or -ID to exclude any car.\r\n"
+            "# Exclusions win. Restart FH2 after editing.\r\n";
         DWORD written = 0;
         const auto size = static_cast<DWORD>(sizeof instructions - 1);
         if (!WriteFile(file, instructions, size, &written, nullptr) || written != size)
@@ -124,8 +133,16 @@ void loadPackPolicy(const std::filesystem::path& gameDir) {
     for (std::string line; std::getline(inclusion, line);) {
         if (line.rfind("\xEF\xBB\xBF", 0) == 0)
             line.erase(0, 3);
+        auto entry = trim(std::string_view(line).substr(0, line.find('#')));
+        const bool exclude = !entry.empty() && entry.front() == '-';
+        if (exclude)
+            entry.remove_prefix(1);
         unsigned id = 0;
-        if (parseCarId(std::string_view(line).substr(0, line.find('#')), id))
+        if (!parseCarId(entry, id))
+            continue;
+        if (exclude && id <= INT_MAX)
+            excludedCarIds.insert(static_cast<int>(id));
+        else if (!exclude)
             includedIds.insert(id);
     }
 
@@ -188,6 +205,41 @@ bool copyAssetPath(const unsigned char* path, char* output, std::size_t capacity
     }
 }
 
+bool readCarMediaName(int id, char* output, std::size_t capacity) {
+    __try {
+        // FH2 builds this tree from SELECT MediaName, Id FROM Data_Car
+        // after opening the active database and applying its modifications.
+        const auto* head = *carMediaNames;
+        if (!head)
+            return false;
+        const auto* node = *reinterpret_cast<const unsigned char* const*>(head + 8);
+        for (unsigned depth = 0; node && node != head && depth < 64; ++depth) {
+            if (node[0x19])
+                break;
+            const auto key = *reinterpret_cast<const int*>(node + 0x20);
+            if (key == id)
+                return copyAssetPath(node + 0x28, output, capacity);
+            node = *reinterpret_cast<const unsigned char* const*>(node + (id < key ? 0 : 0x10));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+bool permitsMediaLod(const std::string& mediaName) {
+    if (excludedPackCars.count(mediaName))
+        return false;
+    if (carMediaNames) {
+        for (const int id : excludedCarIds) {
+            char excluded[128];
+            if (readCarMediaName(id, excluded, sizeof excluded) && mediaName == excluded)
+                return false;
+        }
+    }
+    return true;
+}
+
 void logMask(const char* label, const char* path, std::uint16_t mask) {
     char message[640];
     std::snprintf(message, sizeof message, "%s 0x%04X: %s",
@@ -229,7 +281,7 @@ bool permitsCarModelLod(std::string_view path) {
     if (!isCarModel(path))
         return false;
     path.remove_prefix(kCarsRoot.size());
-    return excludedPackCars.count(std::string(path.substr(0, path.find('\\')))) == 0;
+    return permitsMediaLod(std::string(path.substr(0, path.find('\\'))));
 }
 
 bool endsWith(std::string_view text, std::string_view suffix) {
@@ -565,6 +617,13 @@ DWORD WINAPI install(void*) {
         return 0;
     }
     autovistaControlVtable = game + kAutovistaControlVtableRva;
+    if (!excludedCarIds.empty()) {
+        if (std::memcmp(game + kCarMediaLookupReferenceRva, kCarMediaLookupCode, sizeof kCarMediaLookupCode) != 0) {
+            platform->log(mod, "Could not verify the native car ID lookup. LOD hooks were skipped.");
+            return 0;
+        }
+        carMediaNames = reinterpret_cast<const unsigned char* const*>(game + kCarMediaNamesRva);
+    }
     if (!platform->hook_function(mod, "Observe model LOD header", game + kParseModelRva,
                                  reinterpret_cast<void*>(observeModel), reinterpret_cast<void**>(&originalParseModel)) ||
         !platform->hook_function(mod, "Observe applied dynamic render mode", game + kApplyRenderModeRva,
@@ -597,7 +656,7 @@ bool permitsPreviewLod(std::wstring_view resourceName) {
             mediaName.reserve(stem.size());
             for (wchar_t c : stem)
                 mediaName.push_back(static_cast<char>(c));
-            if (excludedPackCars.count(lowerAscii(std::move(mediaName))))
+            if (!permitsMediaLod(lowerAscii(std::move(mediaName))))
                 return false;
         }
         if (separator == std::wstring_view::npos)
@@ -613,7 +672,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* api) {
     FH2ModInfo info{};
     info.size = sizeof info;
     info.name = "FH2_AutovistaLayer";
-    info.version = "0.5.0";
+    info.version = "0.5.1";
     info.github_repo = "suderek22/FH2_AutovistaLayer";
     info.check_updates = 1;
     info.description = "Includes showroom geometry when the game renders a car at LOD0.";
